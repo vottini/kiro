@@ -169,6 +169,14 @@ class KiroRouter {
      */
     private var gatewayTable = ConcurrentHashMap<NodeId, GatewayEntry>()
 
+    /**
+     * Groups whose active root is an external node on this gateway node.
+     * Populated in [handleBeacon] when a beacon's [Frame.BeaconFrame.activeRoot] matches
+     * an entry in [externalIds]. Used in [handleMulticast] to route frames to
+     * [incomingGatewayMulticast] without requiring an explicit [joinGroup] call.
+     */
+    private var externalRootGroups = ConcurrentHashMap.newKeySet<GroupId>()
+
     private val _gatewayRoutes = MutableStateFlow<Map<NodeId, NodeId>>(emptyMap())
     /**
      * Live view of the gateway table: external NodeId → gateway mesh NodeId.
@@ -210,6 +218,16 @@ class KiroRouter {
      * to the correct downstream interface.
      */
     val incomingGatewayData: SharedFlow<GatewayDataMessage> = _incomingGatewayData
+
+    private val _incomingGatewayMulticast = MutableSharedFlow<MulticastMessage>(extraBufferCapacity = 64)
+    /**
+     * Emits a [MulticastMessage] whenever a [Frame.MulticastFrame] arrives for a group whose
+     * root is an external node registered via [addExternalId]. This node does not need to have
+     * called [joinGroup] — membership is inferred automatically from incoming beacons that
+     * carry an [Frame.BeaconFrame.activeRoot] matching one of this node's external IDs.
+     * The application should forward the payload to the appropriate external interface.
+     */
+    val incomingGatewayMulticast: SharedFlow<MulticastMessage> = _incomingGatewayMulticast
 
     private val _routes = MutableStateFlow<Map<NodeId, NeighborEntry>>(emptyMap())
     /**
@@ -279,6 +297,7 @@ class KiroRouter {
         lastGatewayRelayTime   = ConcurrentHashMap()
         pendingGatewayRelays   = ConcurrentHashMap()
         gatewayTable           = ConcurrentHashMap()
+        externalRootGroups     = ConcurrentHashMap.newKeySet()
         localGroups            = ConcurrentHashMap.newKeySet()
         groupRoots             = ConcurrentHashMap()
         linksMap               = ConcurrentHashMap()
@@ -914,7 +933,10 @@ class KiroRouter {
 
         multicastTree.registerDownstream(frame.groupId, incomingLink)
 
-        if (frame.activeRoot == selfId || frame.activeRoot in externalIds) return
+        if (frame.activeRoot == selfId || frame.activeRoot in externalIds) {
+            if (frame.activeRoot in externalIds) externalRootGroups.add(frame.groupId)
+            return
+        }
         if (silent) return
 
         val route = resolveRouteId(frame.activeRoot)?.let { neighborTable[it] } ?: return
@@ -939,6 +961,10 @@ class KiroRouter {
 
         if (frame.groupId in localGroups) {
             _incomingMulticast.tryEmit(MulticastMessage(frame.srcId, frame.groupId, frame.payload))
+        }
+
+        if (frame.groupId in externalRootGroups) {
+            _incomingGatewayMulticast.tryEmit(MulticastMessage(frame.srcId, frame.groupId, frame.payload))
         }
 
         if (silent) return

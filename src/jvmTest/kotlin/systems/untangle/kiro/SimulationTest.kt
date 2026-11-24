@@ -1112,4 +1112,52 @@ class SimulationTest {
 
         coroutineContext.cancelChildren()
     }
+
+    // ─── Scenario G5: incomingGatewayMulticast — group with external root ─────
+    //
+    //   M(1) ──m1── G(2)  [G is gateway for external node E=100]
+    //
+    //   M joins a group rooted at E=100 (external). M's beacons flow to G, which
+    //   recognises E=100 as its own external ID and anchors the spanning tree.
+    //   G does NOT call joinGroup — membership is inferred from the beacons.
+    //   When M sends a multicast, G receives it on incomingGatewayMulticast so
+    //   the application can forward it to the external interface.
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────
+    //   • G.incomingGatewayMulticast fires with correct groupId, srcId, payload.
+    //   • G.incomingMulticast does NOT fire (G never called joinGroup).
+
+    @Test
+    fun `scenario G5 — external root group, multicast delivered to incomingGatewayMulticast`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium()
+        val m  = node(1u, simLink("M-1", m1))
+        val g  = node(2u, simLink("G-1", m1))
+
+        m.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        delay(OGM_CONV)
+
+        val gid = GroupId(15u)
+        m.joinGroup(gid, roots = listOf(100u))
+        delay(TREE_BUILD)   // M's beacons reach G, G populates externalRootGroups
+
+        // G must NOT receive via incomingMulticast (it never joined).
+        val meshReceived = CompletableDeferred<MulticastMessage>()
+        val gwReceived   = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingMulticast.filter { it.groupId == gid }.first().let { meshReceived.complete(it) } }
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid }.first().let { gwReceived.complete(it) } }
+        delay(SUB_DELAY)
+        m.sendMulticast(gid, "to external".encodeToByteArray())
+
+        val gwMsg = gwReceived.awaitOrFail(message = "G should receive via incomingGatewayMulticast")
+        assertEquals(m.selfId,          gwMsg.srcId)
+        assertEquals(gid,               gwMsg.groupId)
+        assertEquals("to external",     gwMsg.payload.decodeToString())
+
+        val meshMsg = withTimeoutOrNull(500.milliseconds) { meshReceived.await() }
+        assertNull(meshMsg, "G must not receive via incomingMulticast — it never called joinGroup")
+
+        coroutineContext.cancelChildren()
+    }
 }
