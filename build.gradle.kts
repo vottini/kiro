@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "systems.untangle"
-version = "0.6.3"
+version = "0.6.4"
 
 kotlin {
     jvmToolchain(21)
