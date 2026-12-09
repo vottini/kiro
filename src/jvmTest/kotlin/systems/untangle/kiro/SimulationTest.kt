@@ -1160,4 +1160,195 @@ class SimulationTest {
 
         coroutineContext.cancelChildren()
     }
+
+    // ─── Scenario G6: incomingGatewayMulticast — multi-hop relay to gateway ───
+    //
+    //   M(1) ──m1── R(2) ──m2── G(3)  [G is gateway for external node E=100]
+    //
+    //   M's beacons travel through relay R before reaching G. The multicast
+    //   frame must also traverse R before G delivers it to incomingGatewayMulticast.
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────
+    //   • G.incomingGatewayMulticast fires after a 2-hop relay path.
+
+    @Test
+    fun `scenario G6 — multi-hop relay, incomingGatewayMulticast delivered via intermediate node`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium(); val m2 = SimMedium()
+        val m  = node(1u, simLink("M-1", m1))
+        val r  = node(2u, simLink("R-1", m1), simLink("R-2", m2))
+        val g  = node(3u, simLink("G-2", m2))
+
+        m.startIn(this); r.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        delay(OGM_CONV)
+
+        val gid = GroupId(16u)
+        m.joinGroup(gid, roots = listOf(100u))
+        delay(TREE_BUILD)
+
+        val gwReceived = subscribeAndTrigger(g.incomingGatewayMulticast, { it.groupId == gid }) {
+            m.sendMulticast(gid, "multi-hop".encodeToByteArray())
+        }
+        val gwMsg = gwReceived.awaitOrFail(message = "G should receive via incomingGatewayMulticast over 2 hops")
+        assertEquals(m.selfId,     gwMsg.srcId)
+        assertEquals("multi-hop",  gwMsg.payload.decodeToString())
+
+        coroutineContext.cancelChildren()
+    }
+
+    // ─── Scenario G7: incomingGatewayMulticast — multiple mesh members ────────
+    //
+    //   M1(1) ──m1──
+    //                G(3)[external E=100]
+    //   M2(2) ──m1──
+    //
+    //   Two members share the same medium with G. G receives multicasts from both
+    //   via incomingGatewayMulticast. Members also receive each other's multicasts
+    //   via incomingMulticast (heard directly on the shared medium).
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────
+    //   • G.incomingGatewayMulticast fires for M1's send (srcId = M1).
+    //   • G.incomingGatewayMulticast fires for M2's send (srcId = M2).
+    //   • M2 receives M1's multicast via incomingMulticast.
+    //   • M1 receives M2's multicast via incomingMulticast.
+
+    @Test
+    fun `scenario G7 — multiple mesh members, gateway receives all via incomingGatewayMulticast`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium()
+        val m1node = node(1u, simLink("M1-1", m1))
+        val m2node = node(2u, simLink("M2-1", m1))
+        val g      = node(3u, simLink("G-1",  m1))
+
+        m1node.startIn(this); m2node.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        delay(OGM_CONV)
+
+        val gid = GroupId(17u)
+        m1node.joinGroup(gid, roots = listOf(100u))
+        m2node.joinGroup(gid, roots = listOf(100u))
+        delay(TREE_BUILD)
+
+        // ── M1 sends → G and M2 receive ──
+        val gwFrom1  = CompletableDeferred<MulticastMessage>()
+        val m2From1  = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid && it.srcId == m1node.selfId }.first().let { gwFrom1.complete(it) } }
+        launch { m2node.incomingMulticast.filter { it.groupId == gid }.first().let { m2From1.complete(it) } }
+        delay(SUB_DELAY)
+        m1node.sendMulticast(gid, "from M1".encodeToByteArray())
+
+        assertEquals("from M1", gwFrom1.awaitOrFail(message = "G should receive M1's multicast").payload.decodeToString())
+        assertEquals("from M1", m2From1.awaitOrFail(message = "M2 should receive M1's multicast").payload.decodeToString())
+
+        // ── M2 sends → G and M1 receive ──
+        val gwFrom2  = CompletableDeferred<MulticastMessage>()
+        val m1From2  = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid && it.srcId == m2node.selfId }.first().let { gwFrom2.complete(it) } }
+        launch { m1node.incomingMulticast.filter { it.groupId == gid }.first().let { m1From2.complete(it) } }
+        delay(SUB_DELAY)
+        m2node.sendMulticast(gid, "from M2".encodeToByteArray())
+
+        assertEquals("from M2", gwFrom2.awaitOrFail(message = "G should receive M2's multicast").payload.decodeToString())
+        assertEquals("from M2", m1From2.awaitOrFail(message = "M1 should receive M2's multicast").payload.decodeToString())
+
+        coroutineContext.cancelChildren()
+    }
+
+    // ─── Scenario G8: incomingGatewayMulticast — multiple external root groups ─
+    //
+    //   M1(1) ──m1──
+    //                G(3)[externals E1=100, E2=101]
+    //   M2(2) ──m1──
+    //
+    //   G has two external IDs. M1 joins a group rooted at E1, M2 joins a group
+    //   rooted at E2. Each multicast must only appear on incomingGatewayMulticast
+    //   with its own groupId — no cross-contamination between the two groups.
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────
+    //   • G receives M1's multicast with groupId=gid1.
+    //   • G receives M2's multicast with groupId=gid2.
+    //   • Neither multicast triggers the other group's flow.
+
+    @Test
+    fun `scenario G8 — multiple external root groups, no cross-contamination`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium()
+        val m1node = node(1u, simLink("M1-1", m1))
+        val m2node = node(2u, simLink("M2-1", m1))
+        val g      = node(3u, simLink("G-1",  m1))
+
+        m1node.startIn(this); m2node.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        g.addExternalId(101u)
+        delay(OGM_CONV)
+
+        val gid1 = GroupId(18u)
+        val gid2 = GroupId(19u)
+        m1node.joinGroup(gid1, roots = listOf(100u))
+        m2node.joinGroup(gid2, roots = listOf(101u))
+        delay(TREE_BUILD)
+
+        val got1 = CompletableDeferred<MulticastMessage>()
+        val got2 = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid1 }.first().let { got1.complete(it) } }
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid2 }.first().let { got2.complete(it) } }
+        delay(SUB_DELAY)
+        m1node.sendMulticast(gid1, "group1".encodeToByteArray())
+        m2node.sendMulticast(gid2, "group2".encodeToByteArray())
+
+        val msg1 = got1.awaitOrFail(message = "G should receive gid1 multicast")
+        assertEquals(gid1,     msg1.groupId)
+        assertEquals("group1", msg1.payload.decodeToString())
+
+        val msg2 = got2.awaitOrFail(message = "G should receive gid2 multicast")
+        assertEquals(gid2,     msg2.groupId)
+        assertEquals("group2", msg2.payload.decodeToString())
+
+        coroutineContext.cancelChildren()
+    }
+
+    // ─── Scenario G9: incomingGatewayMulticast — gateway also joined the group ─
+    //
+    //   M(1) ──m1── G(2)[external E=100, also joined gid]
+    //
+    //   G both registers E=100 as an external ID and explicitly calls joinGroup.
+    //   Both flows must fire: incomingMulticast (membership) and
+    //   incomingGatewayMulticast (external root).
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────
+    //   • G.incomingMulticast fires (G is a member).
+    //   • G.incomingGatewayMulticast also fires (root is an external ID on G).
+
+    @Test
+    fun `scenario G9 — gateway joined the group, both incomingMulticast and incomingGatewayMulticast fire`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium()
+        val m  = node(1u, simLink("M-1", m1))
+        val g  = node(2u, simLink("G-1", m1))
+
+        m.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        delay(OGM_CONV)
+
+        val gid = GroupId(20u)
+        m.joinGroup(gid, roots = listOf(100u))
+        g.joinGroup(gid, roots = listOf(100u))   // G is both gateway and member
+        delay(TREE_BUILD)
+
+        val meshReceived = CompletableDeferred<MulticastMessage>()
+        val gwReceived   = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingMulticast.filter { it.groupId == gid }.first().let { meshReceived.complete(it) } }
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid }.first().let { gwReceived.complete(it) } }
+        delay(SUB_DELAY)
+        m.sendMulticast(gid, "both flows".encodeToByteArray())
+
+        val meshMsg = meshReceived.awaitOrFail(message = "G should receive via incomingMulticast (member)")
+        assertEquals("both flows", meshMsg.payload.decodeToString())
+
+        val gwMsg = gwReceived.awaitOrFail(message = "G should receive via incomingGatewayMulticast (external root)")
+        assertEquals("both flows", gwMsg.payload.decodeToString())
+
+        coroutineContext.cancelChildren()
+    }
 }

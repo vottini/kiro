@@ -13,9 +13,12 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.logging.Logger
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+
+private val log = Logger.getLogger("systems.untangle.kiro.KiroRouter")
 
 /** Maximum TTL assigned to newly created OGMs and data frames. */
 const val MAX_TTL: UByte = 15u
@@ -55,7 +58,7 @@ data class MulticastMessage(val srcId: NodeId, val groupId: GroupId, val payload
  *
  *  1. On first hearing an OGM, each node waits a random jitter before relaying.
  *  2. During the jitter window, the node counts how many times it hears the same
- *     OGM (from other nodes' relays). This count is stored in [pendingRelays].
+ *     OGM (from other nodes' relays). This count is stored in [pendingOgmRelays].
  *  3. When the jitter timer fires, the relay probability is 1/hearingCount.
  *     The first node to act relays with 100% probability; subsequent nodes, having
  *     already heard one relay, have progressively lower probability. In a dense
@@ -74,7 +77,7 @@ data class MulticastMessage(val srcId: NodeId, val groupId: GroupId, val payload
  *
  * All per-link loops (receive, OGM emit, TX drain) are launched as coroutines
  * within the [CoroutineScope] passed to [start]. State shared across coroutines
- * ([neighborTable], [pendingRelays], [multicastTree]) uses [ConcurrentHashMap]
+ * ([neighborTable], [pendingOgmRelays], [multicastTree]) uses [ConcurrentHashMap]
  * and [AtomicInteger] to avoid explicit locking.
  *
  */
@@ -115,7 +118,7 @@ class KiroRouter {
      * Entries are created when the first copy of an OGM arrives and removed when
      * the jitter timer fires and the relay decision is made.
      */
-    private var pendingRelays = ConcurrentHashMap<Pair<NodeId, UShort>, AtomicInteger>()
+    private var pendingOgmRelays = ConcurrentHashMap<Pair<NodeId, UShort>, AtomicInteger>()
 
     /**
      * Tracks the last time an OGM from each originator was relayed on each outgoing link.
@@ -142,6 +145,9 @@ class KiroRouter {
 
     /** Per-node flood sequence counter for frames originated by this node. */
     private var floodSeq = AtomicInteger(0)
+
+    /** Hearing counts during the jitter window for flood frames, separate from OGM relay counters. */
+    private var pendingFloodRelays = ConcurrentHashMap<Pair<NodeId, UShort>, AtomicInteger>()
 
     // --- Gateway state ---
 
@@ -284,13 +290,14 @@ class KiroRouter {
         neighborTable          = ConcurrentHashMap()
         seenOgms               = SeenWindowCache()
         ogmSeq                 = AtomicInteger(0)
-        pendingRelays          = ConcurrentHashMap()
+        pendingOgmRelays       = ConcurrentHashMap()
         lastOgmRelayTime       = ConcurrentHashMap()
         multicastTree          = MulticastTree()
         seenMulticasts         = SeenWindowCache()
         multicastSeq           = AtomicInteger(0)
         seenFloods             = SeenWindowCache()
         floodSeq               = AtomicInteger(0)
+        pendingFloodRelays     = ConcurrentHashMap()
         externalIds            = ConcurrentHashMap.newKeySet()
         gatewaySeq             = AtomicInteger(0)
         seenGateway            = SeenWindowCache()
@@ -380,6 +387,7 @@ class KiroRouter {
     suspend fun send(dstId: NodeId, payload: ByteArray) {
         if (silent) return
         if (dstId in externalIds) {
+            log.info("[$selfId] incomingGatewayData: src=$selfId dst=$dstId bytes=${payload.size}")
             _incomingGatewayData.tryEmit(GatewayDataMessage(selfId, dstId, payload))
         }
         val route = resolveRouteId(dstId)?.let { neighborTable[it] } ?: return
@@ -627,8 +635,10 @@ class KiroRouter {
                 delay(beaconInterval)
                 continue
             }
-            val activeRoot = resolveActiveRoot(gid) ?: run { delay(1.seconds); return@run null } ?: continue
-            val route = resolveRouteId(activeRoot)?.let { neighborTable[it] } ?: run { delay(1.seconds); return@run null } ?: continue
+            val activeRoot = resolveActiveRoot(gid)
+            if (activeRoot == null) { delay(1.seconds); continue }
+            val route = resolveRouteId(activeRoot)?.let { neighborTable[it] }
+            if (route == null) { delay(1.seconds); continue }
             multicastTree.registerUpstream(gid, route.link)
             if (!silent) txQueue.enqueue(TxEntry(
                 frame         = encode(Frame.BeaconFrame(route.nextHop, selfId, gid, activeRoot)),
@@ -710,12 +720,12 @@ class KiroRouter {
     private suspend fun receiveLoop(link: Link) {
         link.frames.collect { raw ->
             when (val frame = decode(raw)) {
-                is Frame.OgmFrame       -> handleOgm(frame.ogm, link)
-                is Frame.DataFrame      -> handleData(frame)
-                is Frame.BeaconFrame    -> handleBeacon(frame, link)
-                is Frame.MulticastFrame -> handleMulticast(frame, link)
-                is Frame.FloodFrame     -> handleFlood(frame, link)
-                is Frame.GatewayFrame   -> handleGateway(frame, link)
+                is Frame.OgmFrame       -> { log.fine("[$selfId] link=${link.id} OGM: orig=${frame.ogm.originatorId} seq=${frame.ogm.seqNum} ttl=${frame.ogm.ttl}"); handleOgm(frame.ogm, link) }
+                is Frame.DataFrame      -> { log.fine("[$selfId] link=${link.id} DATA: src=${frame.srcId} dst=${frame.dstId} nextHop=${frame.nextHop} ttl=${frame.ttl}"); handleData(frame) }
+                is Frame.BeaconFrame    -> { log.fine("[$selfId] link=${link.id} BEACON: group=${frame.groupId} root=${frame.activeRoot} src=${frame.srcId}"); handleBeacon(frame, link) }
+                is Frame.MulticastFrame -> { log.fine("[$selfId] link=${link.id} MULTICAST: group=${frame.groupId} src=${frame.srcId} ttl=${frame.ttl}"); handleMulticast(frame, link) }
+                is Frame.FloodFrame     -> { log.fine("[$selfId] link=${link.id} FLOOD: src=${frame.srcId} ttl=${frame.ttl}"); handleFlood(frame, link) }
+                is Frame.GatewayFrame   -> { log.fine("[$selfId] link=${link.id} GATEWAY: src=${frame.srcId} ids=${frame.externalIds}"); handleGateway(frame, link) }
                 null                    -> Unit  // malformed or unknown type
             }
         }
@@ -754,7 +764,7 @@ class KiroRouter {
 
         val key = ogm.originatorId to ogm.seqNum
         // computeIfAbsent is atomic in ConcurrentHashMap: only one coroutine creates the counter.
-        val counter = pendingRelays.computeIfAbsent(key) { AtomicInteger(0) }
+        val counter = pendingOgmRelays.computeIfAbsent(key) { AtomicInteger(0) }
         val hearingCount = counter.incrementAndGet()
 
         // Every node on a shared medium must update its routing table when it hears an OGM.
@@ -767,13 +777,13 @@ class KiroRouter {
 
         // Defensive gate: seenOgms catches the rare case where the entry was already processed.
         if (!seenOgms.markIfNew(ogm.originatorId, ogm.seqNum)) {
-            pendingRelays.remove(key)
+            pendingOgmRelays.remove(key)
             return
         }
 
         if (ogm.ttl <= 1u) {
             // TTL exhausted — do not relay, but do update the routing table.
-            pendingRelays.remove(key)
+            pendingOgmRelays.remove(key)
             return
         }
 
@@ -791,7 +801,7 @@ class KiroRouter {
         scope?.launch {
             delay(jitterMs)
             // Read and remove the counter atomically; default to 1 if already removed.
-            val finalCount = pendingRelays.remove(key)?.get() ?: 1
+            val finalCount = pendingOgmRelays.remove(key)?.get() ?: 1
             if (!silent && shouldRelay(finalCount)) {
                 // Relay on all links except the one the OGM arrived on.
                 // Skipping the incoming link avoids pointless retransmission back
@@ -897,15 +907,18 @@ class KiroRouter {
     private suspend fun handleData(frame: Frame.DataFrame) {
         if (frame.nextHop != selfId) return
         if (frame.dstId == selfId) {
+            log.info("[$selfId] incomingData: src=${frame.srcId} bytes=${frame.payload.size}")
             _incomingData.tryEmit(frame.srcId to frame.payload)
             return
         }
         if (frame.dstId in externalIds) {
+            log.info("[$selfId] incomingGatewayData: src=${frame.srcId} dst=${frame.dstId} bytes=${frame.payload.size}")
             _incomingGatewayData.tryEmit(GatewayDataMessage(frame.srcId, frame.dstId, frame.payload))
         }
         if (silent) return
         if (frame.ttl == 0u.toUByte()) return
         val route = resolveRouteId(frame.dstId)?.let { neighborTable[it] } ?: return
+        log.info("[$selfId] forwarding DATA: src=${frame.srcId} dst=${frame.dstId} via=${route.nextHop} link=${route.link.id} ttl=${frame.ttl - 1u}")
         txQueue.enqueue(TxEntry(
             frame         = encode(frame.copy(nextHop = route.nextHop, ttl = (frame.ttl - 1u).toUByte())),
             eligibleLinks = setOf(route.link),
@@ -933,13 +946,15 @@ class KiroRouter {
 
         multicastTree.registerDownstream(frame.groupId, incomingLink)
 
-        if (frame.activeRoot == selfId || frame.activeRoot in externalIds) {
-            if (frame.activeRoot in externalIds) externalRootGroups.add(frame.groupId)
+        if (frame.activeRoot in externalIds) {
+            externalRootGroups.add(frame.groupId)
             return
         }
+        if (frame.activeRoot == selfId) return
         if (silent) return
 
         val route = resolveRouteId(frame.activeRoot)?.let { neighborTable[it] } ?: return
+        log.info("[$selfId] relaying BEACON: group=${frame.groupId} root=${frame.activeRoot} toward=${route.nextHop} link=${route.link.id}")
         multicastTree.registerUpstream(frame.groupId, route.link)
         txQueue.enqueue(TxEntry(
             frame         = encode(frame.copy(nextHop = route.nextHop)),
@@ -960,10 +975,12 @@ class KiroRouter {
         if (!seenMulticasts.markIfNew(frame.srcId, frame.seqNum)) return
 
         if (frame.groupId in localGroups) {
+            log.info("[$selfId] incomingMulticast: group=${frame.groupId} src=${frame.srcId} bytes=${frame.payload.size}")
             _incomingMulticast.tryEmit(MulticastMessage(frame.srcId, frame.groupId, frame.payload))
         }
 
         if (frame.groupId in externalRootGroups) {
+            log.info("[$selfId] incomingGatewayMulticast: group=${frame.groupId} src=${frame.srcId} bytes=${frame.payload.size}")
             _incomingGatewayMulticast.tryEmit(MulticastMessage(frame.srcId, frame.groupId, frame.payload))
         }
 
@@ -971,7 +988,10 @@ class KiroRouter {
         if (frame.ttl == 0u.toUByte()) return
 
         val relayed = frame.copy(ttl = (frame.ttl - 1u).toUByte())
-        multicastTree.linksFor(frame.groupId, except = incomingLink).forEach { outLink ->
+        val outLinks = multicastTree.linksFor(frame.groupId, except = incomingLink)
+        if (outLinks.isNotEmpty())
+            log.info("[$selfId] relaying MULTICAST: group=${frame.groupId} src=${frame.srcId} on [${outLinks.joinToString { it.id }}]")
+        outLinks.forEach { outLink ->
             txQueue.enqueue(TxEntry(encode(relayed), setOf(outLink), PacketFlavor.MULTICAST))
         }
     }
@@ -988,18 +1008,19 @@ class KiroRouter {
         if (frame.srcId == selfId) return
 
         val key = frame.srcId to frame.seqNum
-        val counter = pendingRelays.computeIfAbsent(key) { AtomicInteger(0) }
+        val counter = pendingFloodRelays.computeIfAbsent(key) { AtomicInteger(0) }
         val hearingCount = counter.incrementAndGet()
 
         if (!seenFloods.markIfNew(frame.srcId, frame.seqNum)) {
-            pendingRelays.remove(key)
+            pendingFloodRelays.remove(key)
             return
         }
 
+        log.info("[$selfId] incomingFlood: src=${frame.srcId} bytes=${frame.payload.size}")
         _incomingFlood.tryEmit(frame.srcId to frame.payload)
 
         if (frame.ttl == 0u.toUByte()) {
-            pendingRelays.remove(key)
+            pendingFloodRelays.remove(key)
             return
         }
 
@@ -1008,9 +1029,12 @@ class KiroRouter {
 
         scope?.launch {
             delay(jitterMs)
-            val finalCount = pendingRelays.remove(key)?.get() ?: 1
+            val finalCount = pendingFloodRelays.remove(key)?.get() ?: 1
             if (!silent && shouldRelay(finalCount)) {
-                linksMap.values.filter { it.id != incomingLink.id }.forEach { outLink ->
+                val outLinks = linksMap.values.filter { it.id != incomingLink.id }
+                if (outLinks.isNotEmpty())
+                    log.info("[$selfId] relaying FLOOD: src=${frame.srcId} on [${outLinks.joinToString { it.id }}]")
+                outLinks.forEach { outLink ->
                     txQueue.enqueue(TxEntry(encode(relayed), setOf(outLink), PacketFlavor.FLOOD))
                 }
             }
@@ -1034,8 +1058,8 @@ class KiroRouter {
         val now = Instant.now()
         frame.externalIds.forEach { extId ->
             gatewayTable[extId] = GatewayEntry(
-                gatewayId   = frame.srcId,
-                lastSeen    = now,
+                gatewayId    = frame.srcId,
+                lastSeen     = now,
                 intervalSecs = frame.gatewayIntervalSecs.toInt().coerceAtLeast(1)
             )
         }
