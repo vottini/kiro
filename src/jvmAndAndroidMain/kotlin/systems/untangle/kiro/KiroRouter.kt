@@ -976,7 +976,10 @@ class KiroRouter {
             externalRootGroups.add(frame.groupId)
             return
         }
-        if (frame.activeRoot == selfId) return
+        if (frame.activeRoot == selfId) {
+            if (externalIds.isNotEmpty()) externalRootGroups.add(frame.groupId)
+            return
+        }
         if (silent) return
 
         val route = resolveRouteId(frame.activeRoot)?.let { neighborTable[it] } ?: return

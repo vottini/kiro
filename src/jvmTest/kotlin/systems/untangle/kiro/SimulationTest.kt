@@ -1351,4 +1351,43 @@ class SimulationTest {
 
         coroutineContext.cancelChildren()
     }
+
+    // ─── Scenario G10: incomingGatewayMulticast — gateway is the group root ────
+    //
+    //   M(1) ──m1── G(2)[external E=100, root of gid]
+    //
+    //   G is listed as the group root (roots=listOf(2u)) and has an external ID.
+    //   M's beacon will carry activeRoot=G.selfId. Before the fix, handleBeacon
+    //   returned early on (activeRoot == selfId) without adding to externalRootGroups,
+    //   so incomingGatewayMulticast never fired even though G had external peers.
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────────
+    //   • G.incomingGatewayMulticast fires when M sends a multicast for gid.
+
+    @Test
+    fun `scenario G10 — gateway is the group root with external peers, incomingGatewayMulticast fires`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium()
+        val m  = node(1u, simLink("M-1", m1))
+        val g  = node(2u, simLink("G-1", m1))
+
+        m.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        delay(OGM_CONV)
+
+        val gid = GroupId(21u)
+        m.joinGroup(gid, roots = listOf(2u))   // M routes beacons toward G (the root)
+        g.joinGroup(gid, roots = listOf(2u))   // G is its own root
+        delay(TREE_BUILD)
+
+        val gwReceived = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid }.first().let { gwReceived.complete(it) } }
+        delay(SUB_DELAY)
+        m.sendMulticast(gid, "root-is-self".encodeToByteArray())
+
+        val gwMsg = gwReceived.awaitOrFail(message = "G should receive via incomingGatewayMulticast when it is the root and has external peers")
+        assertEquals("root-is-self", gwMsg.payload.decodeToString())
+
+        coroutineContext.cancelChildren()
+    }
 }
