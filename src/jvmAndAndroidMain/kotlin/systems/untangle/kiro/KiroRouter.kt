@@ -18,7 +18,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private fun kiroLog(direction: String, channel: String, payload: ByteArray) =
-    println("[${System.currentTimeMillis()}] [KIRO] [$direction] [$channel] ${payload.decodeToString()}")
+    println("[${System.currentTimeMillis()}] [KIRO] [$direction] [$channel] bytes=${payload.size}")
 
 /** Maximum TTL assigned to newly created OGMs and data frames. */
 const val MAX_TTL: UByte = 15u
