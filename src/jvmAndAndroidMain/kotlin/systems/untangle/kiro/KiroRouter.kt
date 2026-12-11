@@ -71,6 +71,21 @@ data class MulticastMessage(val srcId: NodeId, val groupId: GroupId, val payload
  * [sendMulticast] to reach all members via tree-based forwarding rather than
  * network-wide flooding.
  *
+ * ## Gateway multicast forwarding
+ *
+ * A gateway node (one with registered external IDs via [addExternalId]) can bridge
+ * mesh multicasts to external peers without joining the group itself. When beacons
+ * arrive at a gateway node and their [Frame.BeaconFrame.activeRoot] is either an
+ * external ID or the gateway's own [selfId], the group is added to [externalRootGroups].
+ * Subsequent multicast frames for that group are emitted on [incomingGatewayMulticast]
+ * in addition to (or instead of) [incomingMulticast], so the application can forward
+ * them to the appropriate external interface.
+ *
+ * The [roots] list passed to [joinGroup] should rank candidates by ownership priority:
+ * the actual group owner (often an external node) first, so [resolveActiveRoot] picks
+ * it over lower-ID mesh nodes. External IDs are preferred over mesh candidates
+ * regardless of their position in the list once they are reachable.
+ *
  * ## Concurrency model
  *
  * All per-link loops (receive, OGM emit, TX drain) are launched as coroutines
@@ -174,10 +189,13 @@ class KiroRouter {
     private var gatewayTable = ConcurrentHashMap<NodeId, GatewayEntry>()
 
     /**
-     * Groups whose active root is an external node on this gateway node.
-     * Populated in [handleBeacon] when a beacon's [Frame.BeaconFrame.activeRoot] matches
-     * an entry in [externalIds]. Used in [handleMulticast] to route frames to
-     * [incomingGatewayMulticast] without requiring an explicit [joinGroup] call.
+     * Groups for which this node acts as a gateway termination point, populated in
+     * [handleBeacon] under two conditions:
+     *  1. [Frame.BeaconFrame.activeRoot] is in [externalIds] — the group root is a node
+     *     directly connected to this gateway via an external interface.
+     *  2. [Frame.BeaconFrame.activeRoot] == [selfId] and [externalIds] is non-empty —
+     *     this node is elected as the group root and has external peers to forward to.
+     * Membership in this set causes [handleMulticast] to emit on [incomingGatewayMulticast].
      */
     private var externalRootGroups = ConcurrentHashMap.newKeySet<GroupId>()
 
@@ -225,10 +243,21 @@ class KiroRouter {
 
     private val _incomingGatewayMulticast = MutableSharedFlow<MulticastMessage>(extraBufferCapacity = 64)
     /**
-     * Emits a [MulticastMessage] whenever a [Frame.MulticastFrame] arrives for a group whose
-     * root is an external node registered via [addExternalId]. This node does not need to have
-     * called [joinGroup] — membership is inferred automatically from incoming beacons that
-     * carry an [Frame.BeaconFrame.activeRoot] matching one of this node's external IDs.
+     * Emits a [MulticastMessage] whenever a [Frame.MulticastFrame] arrives for a group in
+     * [externalRootGroups]. This covers two topologies:
+     *
+     *  - **External root**: the group owner is a node connected to this gateway via an
+     *    external interface ([addExternalId]). Beacons from downstream mesh members carry
+     *    that external node as [Frame.BeaconFrame.activeRoot], and this gateway is the
+     *    natural termination point of the spanning tree.
+     *
+     *  - **Self as root**: this node is elected as the group root (lowest-priority mesh
+     *    candidate after external IDs) and has external peers. Downstream beacons carry
+     *    [selfId] as [Frame.BeaconFrame.activeRoot].
+     *
+     * This node does not need to have called [joinGroup]; gateway delivery is driven
+     * entirely by beacon observations. If the node IS also a group member, both
+     * [incomingMulticast] and [incomingGatewayMulticast] fire for the same frame.
      * The application should forward the payload to the appropriate external interface.
      */
     val incomingGatewayMulticast: SharedFlow<MulticastMessage> = _incomingGatewayMulticast
@@ -381,6 +410,10 @@ class KiroRouter {
     /**
      * Sends [payload] to [dstId] via the best known next-hop route.
      * Silently drops the frame if no route to [dstId] exists yet.
+     *
+     * @param srcOverride If non-null, stamps this ID as the frame's originator instead of
+     *   [selfId]. Use this when a gateway is forwarding a message on behalf of an external
+     *   node so that the mesh recipient sees the real author rather than the gateway.
      */
     suspend fun send(dstId: NodeId, payload: ByteArray, srcOverride: NodeId? = null) {
         if (silent) return
@@ -407,11 +440,13 @@ class KiroRouter {
      * Registers this node as a member of [gid] and starts the beacon loop that
      * maintains this node's branch in the multicast spanning tree.
      *
-     * [roots] is stored in [groupRoots] and consulted by [beaconLoop]: the first
-     * root with a known route becomes the [Frame.BeaconFrame.activeRoot], keeping
-     * the tree alive. If [selfId] is in [roots], this node IS the root — beacons
-     * flow toward it, not from it, so no beacon loop is launched. If [roots] is
-     * empty, there is no destination to beacon toward and no loop is launched.
+     * [roots] is stored in [groupRoots] and consulted by [beaconLoop] via
+     * [resolveActiveRoot]: the first reachable root becomes the
+     * [Frame.BeaconFrame.activeRoot], keeping the tree alive. External IDs (registered
+     * via [addExternalId]) are checked before mesh candidates regardless of list order,
+     * so callers should rank [roots] by ownership priority — the group owner first —
+     * and let the external-ID preference handle gateway topologies automatically.
+     * If [roots] is empty there is no destination to beacon toward and no loop is launched.
      *
      * [beaconInterval] controls how often beacons are sent. It should be shorter
      * than [staleThreshold] (default: staleThreshold/3) so the tree branch does
@@ -483,10 +518,15 @@ class KiroRouter {
     /**
      * Sends [payload] to all members of group [gid] via the multicast spanning tree.
      *
-     * The frame is pre-marked in [seenMulticasts] to prevent this node from
-     * re-delivering its own multicast when relays echo it back via the tree.
+     * The frame is pre-marked in [seenMulticasts] using [srcOverride] (or [selfId] if
+     * null) to suppress echo re-delivery when the broadcast bounces back from the tree.
      * Silently drops if this node has no registered tree links for [gid] yet
      * (i.e. no beacons have been received, so the tree is not yet built).
+     *
+     * @param srcOverride If non-null, stamps this ID as the frame's originator instead of
+     *   [selfId]. Use this when a gateway is forwarding a multicast on behalf of an external
+     *   node so that mesh recipients see the real author. The echo suppression key is set to
+     *   [srcOverride] so that the broadcast echo is correctly dropped on return.
      */
     suspend fun sendMulticast(gid: GroupId, payload: ByteArray, srcOverride: NodeId? = null) {
         if (silent) return
@@ -652,8 +692,14 @@ class KiroRouter {
 
     /**
      * Returns the first reachable root candidate for [gid].
-     * Returns `null` if no candidates are registered or none currently has a route
-     * in [neighborTable] or [gatewayTable].
+     *
+     * Checks [externalIds] first so that directly-connected external nodes are always
+     * preferred over mesh nodes, regardless of their position in the candidates list.
+     * This ensures that when the group owner is an external node and [roots] is ranked
+     * by ownership priority, the owner wins the election even if lower-ID mesh nodes
+     * appear later in the list and happen to become reachable first.
+     *
+     * Returns `null` if no candidates are registered or none is currently reachable.
      */
     private fun resolveActiveRoot(gid: GroupId): NodeId? {
         val candidates = groupRoots[gid] ?: return null
@@ -933,8 +979,11 @@ class KiroRouter {
      *  - Drops frames not addressed to this node ([nextHop] check).
      *  - Registers the incoming link in [multicastTree] — this node is on the path
      *    between the beacon's source and the active root.
-     *  - If this node IS the active root ([frame.activeRoot] == [selfId]), the tree
-     *    entry is sufficient; no further relay needed.
+     *  - If [frame.activeRoot] is in [externalIds], this node is the gateway termination
+     *    point: the group is marked in [externalRootGroups] and the beacon is not relayed.
+     *  - If [frame.activeRoot] == [selfId] and this node has external peers, it is elected
+     *    as the spanning-tree root and must forward multicasts to DC; the group is marked
+     *    in [externalRootGroups] and the beacon is not relayed.
      *  - Otherwise, registers the outgoing link and forwards the beacon one hop closer
      *    to [frame.activeRoot], so the next relay can also record its two links.
      *
@@ -969,7 +1018,11 @@ class KiroRouter {
      * Handles an incoming [Frame.MulticastFrame]:
      *  1. Deduplicates via [seenMulticasts] — drops if already seen.
      *  2. Delivers to [incomingMulticast] if this node is a member of the group.
-     *  3. Forwards on all other tree links for this group (excluding the incoming
+     *  3. Delivers to [incomingGatewayMulticast] if the group is in [externalRootGroups],
+     *     so the application can forward the payload to external peers. This fires
+     *     independently of step 2 — both flows emit when the node is both a member
+     *     and a gateway for the same group.
+     *  4. Forwards on all other tree links for this group (excluding the incoming
      *     link to prevent echo), decrementing TTL. If [multicastTree] has no
      *     outgoing links for this group the frame is not forwarded (leaf node).
      */
