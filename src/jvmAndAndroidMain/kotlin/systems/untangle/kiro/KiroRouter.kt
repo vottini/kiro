@@ -384,18 +384,19 @@ class KiroRouter {
      * Sends [payload] to [dstId] via the best known next-hop route.
      * Silently drops the frame if no route to [dstId] exists yet.
      */
-    suspend fun send(dstId: NodeId, payload: ByteArray) {
+    suspend fun send(dstId: NodeId, payload: ByteArray, srcOverride: NodeId? = null) {
         if (silent) return
+        val effectiveSrc = srcOverride ?: selfId
         val channel = if (dstId in externalIds || gatewayTable.containsKey(dstId)) "gateway" else "peer"
         kiroLog("SENT", channel, payload)
         if (dstId in externalIds) {
             kiroLog("REC", "gateway", payload)
-            _incomingGatewayData.tryEmit(GatewayDataMessage(selfId, dstId, payload))
+            _incomingGatewayData.tryEmit(GatewayDataMessage(effectiveSrc, dstId, payload))
         }
         val route = resolveRouteId(dstId)?.let { neighborTable[it] } ?: return
         val frame = Frame.DataFrame(
             nextHop = route.nextHop,
-            srcId   = selfId,
+            srcId   = effectiveSrc,
             dstId   = dstId,
             ttl     = MAX_TTL,
             payload = payload
@@ -492,12 +493,13 @@ class KiroRouter {
      * Silently drops if this node has no registered tree links for [gid] yet
      * (i.e. no beacons have been received, so the tree is not yet built).
      */
-    suspend fun sendMulticast(gid: GroupId, payload: ByteArray) {
+    suspend fun sendMulticast(gid: GroupId, payload: ByteArray, srcOverride: NodeId? = null) {
         if (silent) return
         kiroLog("SENT", "multicast", payload)
+        val effectiveSrc = srcOverride ?: selfId
         val seq = multicastSeq.getAndIncrement().toUShort()
-        seenMulticasts.markIfNew(selfId, seq)
-        val frame = Frame.MulticastFrame(selfId, gid, seq, MAX_TTL, payload)
+        seenMulticasts.markIfNew(effectiveSrc, seq)
+        val frame = Frame.MulticastFrame(effectiveSrc, gid, seq, MAX_TTL, payload)
         multicastTree.allLinksFor(gid).forEach { link ->
             txQueue.enqueue(TxEntry(encode(frame), setOf(link), PacketFlavor.MULTICAST))
         }
