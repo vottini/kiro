@@ -17,8 +17,6 @@ import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-private fun kiroLog(direction: String, channel: String, payload: ByteArray) =
-    println("[${System.currentTimeMillis()}] [KIRO] [$direction] [$channel] bytes=${payload.size}")
 
 /** Maximum TTL assigned to newly created OGMs and data frames. */
 const val MAX_TTL: UByte = 15u
@@ -387,10 +385,7 @@ class KiroRouter {
     suspend fun send(dstId: NodeId, payload: ByteArray, srcOverride: NodeId? = null) {
         if (silent) return
         val effectiveSrc = srcOverride ?: selfId
-        val channel = if (dstId in externalIds || gatewayTable.containsKey(dstId)) "gateway" else "peer"
-        kiroLog("SENT", channel, payload)
         if (dstId in externalIds) {
-            kiroLog("REC", "gateway", payload)
             _incomingGatewayData.tryEmit(GatewayDataMessage(effectiveSrc, dstId, payload))
         }
         val route = resolveRouteId(dstId)?.let { neighborTable[it] } ?: return
@@ -495,7 +490,6 @@ class KiroRouter {
      */
     suspend fun sendMulticast(gid: GroupId, payload: ByteArray, srcOverride: NodeId? = null) {
         if (silent) return
-        kiroLog("SENT", "multicast", payload)
         val effectiveSrc = srcOverride ?: selfId
         val seq = multicastSeq.getAndIncrement().toUShort()
         seenMulticasts.markIfNew(effectiveSrc, seq)
@@ -519,7 +513,6 @@ class KiroRouter {
      */
     suspend fun flood(payload: ByteArray, respectSilent: Boolean = false) {
         if (respectSilent && silent) return
-        kiroLog("SENT", "peer", payload)
         val seq = floodSeq.getAndIncrement().toUShort()
         seenFloods.markIfNew(selfId, seq)
         val frame = Frame.FloodFrame(selfId, seq, MAX_TTL, payload)
@@ -568,7 +561,6 @@ class KiroRouter {
         while (true) {
             if (!silent) {
                 val seq = ogmSeq.getAndIncrement().toUShort()
-                println("[${System.currentTimeMillis()}] [KIRO] [OGM] [SENT] seq=$seq link=${link.id}")
                 txQueue.enqueue(TxEntry(
                     frame         = encode(Frame.OgmFrame(Ogm(selfId, selfId, seq, MAX_TTL, tier, intervalSecs))),
                     eligibleLinks = setOf(link),
@@ -592,7 +584,6 @@ class KiroRouter {
             if (ids.isNotEmpty() && !silent) {
                 val seq = gatewaySeq.getAndIncrement().toUShort()
                 seenGateway.markIfNew(selfId, seq)
-                println("[${System.currentTimeMillis()}] [KIRO] [GATEWAY] [SENT] ids=$ids seq=$seq link=${link.id}")
                 txQueue.enqueue(TxEntry(
                     frame         = encode(Frame.GatewayFrame(selfId, seq, MAX_TTL, intervalSecs, ids)),
                     eligibleLinks = setOf(link),
@@ -649,7 +640,6 @@ class KiroRouter {
             if (route == null) { delay(1.seconds); continue }
             multicastTree.registerUpstream(gid, route.link)
             if (!silent) {
-                println("[${System.currentTimeMillis()}] [KIRO] [BEACON] [SENT] group=$gid root=$activeRoot toward=${route.nextHop} link=${route.link.id}")
                 txQueue.enqueue(TxEntry(
                     frame         = encode(Frame.BeaconFrame(route.nextHop, selfId, gid, activeRoot)),
                     eligibleLinks = setOf(route.link),
@@ -698,21 +688,14 @@ class KiroRouter {
                     entry.link.ogmInterval.inWholeMilliseconds
                 entry.lastSeen.plusMillis(intervalMs * neighborPurgeMultiplier).isBefore(now)
             }
-            staleNeighbors.forEach { (id, entry) ->
-                val isDirect = entry.nextHop == id
-                println("[${System.currentTimeMillis()}] [KIRO] [ROUTE] ${if (isDirect) "DC timeout" else "route timeout"}: node=$id via=${entry.nextHop}")
-                neighborTable.remove(id)
-            }
+            staleNeighbors.forEach { (id, _) -> neighborTable.remove(id) }
             if (staleNeighbors.isNotEmpty()) _routes.value = neighborTable.toMap()
 
             val staleGateways = gatewayTable.filter { (_, entry) ->
                 val intervalMs = entry.intervalSecs.toLong() * 1000L
                 entry.lastSeen.plusMillis(intervalMs * gatewayIntervalMultiplier * neighborPurgeMultiplier).isBefore(now)
             }
-            staleGateways.forEach { (extId, entry) ->
-                println("[${System.currentTimeMillis()}] [KIRO] [GATEWAY] timeout: external=$extId via=${entry.gatewayId}")
-                gatewayTable.remove(extId)
-            }
+            staleGateways.forEach { (extId, _) -> gatewayTable.remove(extId) }
             if (staleGateways.isNotEmpty()) _gatewayRoutes.value = gatewayTable.mapValues { it.value.gatewayId }
         }
     }
@@ -782,8 +765,6 @@ class KiroRouter {
      */
     private suspend fun handleOgm(ogm: Ogm, link: Link) {
         if (ogm.originatorId == selfId) return
-        println("[${System.currentTimeMillis()}] [KIRO] [OGM] [REC] orig=${ogm.originatorId} via=${ogm.senderId} seq=${ogm.seqNum} ttl=${ogm.ttl} link=${link.id}")
-
         val key = ogm.originatorId to ogm.seqNum
         // computeIfAbsent is atomic in ConcurrentHashMap: only one coroutine creates the counter.
         val counter = pendingOgmRelays.computeIfAbsent(key) { AtomicInteger(0) }
@@ -902,11 +883,6 @@ class KiroRouter {
                 current == null
                 || ogm.minBandwidthTier > current.minBandwidthTier
                 || (ogm.minBandwidthTier == current.minBandwidthTier && ogm.ttl >= current.bestTtl) -> {
-                    val isDirect = ogm.senderId == ogm.originatorId
-                    if (current == null)
-                        println("[${System.currentTimeMillis()}] [KIRO] [ROUTE] ${if (isDirect) "DC established" else "new route"}: node=${ogm.originatorId} via=${ogm.senderId} link=${link.id}")
-                    else
-                        println("[${System.currentTimeMillis()}] [KIRO] [ROUTE] updated: node=${ogm.originatorId} via=${ogm.senderId} link=${link.id}")
                     NeighborEntry(
                         nextHop                  = ogm.senderId,
                         link                     = link,
@@ -935,12 +911,10 @@ class KiroRouter {
     private suspend fun handleData(frame: Frame.DataFrame) {
         if (frame.nextHop != selfId) return
         if (frame.dstId == selfId) {
-            kiroLog("REC", "peer", frame.payload)
             _incomingData.tryEmit(frame.srcId to frame.payload)
             return
         }
         if (frame.dstId in externalIds) {
-            kiroLog("REC", "gateway", frame.payload)
             _incomingGatewayData.tryEmit(GatewayDataMessage(frame.srcId, frame.dstId, frame.payload))
         }
         if (silent) return
@@ -970,8 +944,6 @@ class KiroRouter {
      */
     private suspend fun handleBeacon(frame: Frame.BeaconFrame, incomingLink: Link) {
         if (frame.nextHop != selfId) return
-        println("[${System.currentTimeMillis()}] [KIRO] [BEACON] [REC] group=${frame.groupId} root=${frame.activeRoot} from=${frame.srcId} link=${incomingLink.id}")
-
         multicastTree.registerDownstream(frame.groupId, incomingLink)
 
         if (frame.activeRoot in externalIds) {
@@ -1005,12 +977,10 @@ class KiroRouter {
         if (!seenMulticasts.markIfNew(frame.srcId, frame.seqNum)) return
 
         if (frame.groupId in localGroups) {
-            kiroLog("REC", "multicast", frame.payload)
             _incomingMulticast.tryEmit(MulticastMessage(frame.srcId, frame.groupId, frame.payload))
         }
 
         if (frame.groupId in externalRootGroups) {
-            kiroLog("REC", "gateway", frame.payload)
             _incomingGatewayMulticast.tryEmit(MulticastMessage(frame.srcId, frame.groupId, frame.payload))
         }
 
@@ -1044,7 +1014,6 @@ class KiroRouter {
             return
         }
 
-        kiroLog("REC", "peer", frame.payload)
         _incomingFlood.tryEmit(frame.srcId to frame.payload)
 
         if (frame.ttl == 0u.toUByte()) {
@@ -1076,8 +1045,6 @@ class KiroRouter {
      */
     private suspend fun handleGateway(frame: Frame.GatewayFrame, incomingLink: Link) {
         if (frame.srcId == selfId) return
-        println("[${System.currentTimeMillis()}] [KIRO] [GATEWAY] [REC] src=${frame.srcId} ids=${frame.externalIds} seq=${frame.seqNum} link=${incomingLink.id}")
-
         val key     = frame.srcId to frame.seqNum
         val counter = pendingGatewayRelays.computeIfAbsent(key) { AtomicInteger(0) }
         val hearingCount = counter.incrementAndGet()
@@ -1090,7 +1057,6 @@ class KiroRouter {
                 lastSeen     = now,
                 intervalSecs = frame.gatewayIntervalSecs.toInt().coerceAtLeast(1)
             )
-            if (isNew) println("[${System.currentTimeMillis()}] [KIRO] [GATEWAY] established: external=$extId via=${frame.srcId}")
         }
         _gatewayRoutes.value = gatewayTable.mapValues { it.value.gatewayId }
 
