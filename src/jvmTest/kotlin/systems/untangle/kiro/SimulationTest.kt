@@ -1390,4 +1390,44 @@ class SimulationTest {
 
         coroutineContext.cancelChildren()
     }
+
+    // ─── Scenario G11: incomingGatewayMulticast — external node is the root ────
+    //
+    //   M(1) ──m1── G(2)[external E=100]
+    //
+    //   The group owner is external node E=100. C2FN passes roots ranked by
+    //   ownership: roots=[100u, 1u, 2u]. resolveActiveRoot must recognise 100u
+    //   via externalIds even though it is first in the list and not in
+    //   neighborTable or gatewayTable.
+    //
+    //   Assertions
+    //   ─────────────────────────────────────────────────────────────────────────
+    //   • G.incomingGatewayMulticast fires when M sends a multicast for gid.
+
+    @Test
+    fun `scenario G11 — external node is the group owner and first root candidate`() = runBlocking(Dispatchers.Default) {
+        val m1 = SimMedium()
+        val m  = node(1u, simLink("M-1", m1))
+        val g  = node(2u, simLink("G-1", m1))
+
+        m.startIn(this); g.startIn(this)
+        g.addExternalId(100u)
+        delay(OGM_CONV)
+
+        val gid = GroupId(22u)
+        // External owner first — G must pick 100u via externalIds check
+        m.joinGroup(gid, roots = listOf(100u, 1u, 2u))
+        g.joinGroup(gid, roots = listOf(100u, 1u, 2u))
+        delay(TREE_BUILD)
+
+        val gwReceived = CompletableDeferred<MulticastMessage>()
+        launch { g.incomingGatewayMulticast.filter { it.groupId == gid }.first().let { gwReceived.complete(it) } }
+        delay(SUB_DELAY)
+        m.sendMulticast(gid, "external-owner".encodeToByteArray())
+
+        val gwMsg = gwReceived.awaitOrFail(message = "G should receive via incomingGatewayMulticast when external node owns the group")
+        assertEquals("external-owner", gwMsg.payload.decodeToString())
+
+        coroutineContext.cancelChildren()
+    }
 }

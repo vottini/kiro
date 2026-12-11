@@ -665,7 +665,7 @@ class KiroRouter {
      */
     private fun resolveActiveRoot(gid: GroupId): NodeId? {
         val candidates = groupRoots[gid] ?: return null
-        return candidates.firstOrNull { neighborTable[it] != null || gatewayTable[it] != null }
+        return candidates.firstOrNull { it in externalIds || neighborTable[it] != null || gatewayTable[it] != null }
     }
 
     /** Returns the mesh NodeId to route toward for [id]: itself if a mesh node, the gateway if external. */
